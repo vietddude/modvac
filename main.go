@@ -4,163 +4,96 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"time"
 )
 
 const usage = `modvac: reclaim space in the Go module cache
 
-usage:
-  modvac scan  [-v] [-min-age 24h] [root ...]   report cache size and what prune would remove
-  modvac prune [-v] [-min-age 24h] root ...     remove versions no go.sum under the roots uses
-  modvac dedupe [-n] [-v]                       store identical files once (APFS, btrfs, XFS clones)
+  modvac prune [-n] [-v] [-min-age 24h] root ...
+      remove versions that no go.sum, go.work.sum, go.mod or go.work under the roots uses
 
-Every go.sum, go.work.sum, go.mod and go.work under the roots marks what to keep.
+  modvac dedupe [-n] [-v]
+      store identical files once, as copy-on-write clones (APFS, btrfs, XFS)
+
+  -n  dry run, only report
+  -v  list each version or file
 `
 
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprint(os.Stderr, usage)
-		os.Exit(2)
-	}
-	var err error
-	switch os.Args[1] {
-	case "scan":
-		err = run(os.Args[2:], false)
-	case "prune":
-		err = run(os.Args[2:], true)
-	case "dedupe":
-		err = runDedupe(os.Args[2:])
-	case "help", "-h", "--help":
-		fmt.Print(usage)
-	default:
-		fmt.Fprint(os.Stderr, usage)
-		os.Exit(2)
-	}
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "modvac:", err)
-		os.Exit(1)
-	}
-}
-
-func run(args []string, prune bool) error {
 	flags := flag.NewFlagSet("modvac", flag.ExitOnError)
-	verbose := flags.Bool("v", false, "list every version")
-	minAge := flags.Duration("min-age", 24*time.Hour, "keep versions downloaded more recently than this")
-	flags.Parse(args)
+	flags.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	dry := flags.Bool("n", false, "")
+	verbose := flags.Bool("v", false, "")
+	minAge := flags.Duration("min-age", 24*time.Hour, "")
+	if len(os.Args) < 2 {
+		flags.Usage()
+		os.Exit(2)
+	}
+	flags.Parse(os.Args[2:])
 
-	roots := flags.Args()
-	if prune && len(roots) == 0 {
-		return fmt.Errorf("prune needs at least one project root, e.g. modvac prune ~/code")
+	switch os.Args[1] {
+	case "prune":
+		prune(flags.Args(), *dry, *verbose, *minAge)
+	case "dedupe":
+		dedupe(loadCache(goModCache()), *dry, *verbose)
+	default:
+		flags.Usage()
+		os.Exit(2)
 	}
-	for i, r := range roots {
-		abs, err := filepath.Abs(r)
-		if err != nil {
-			return err
-		}
-		roots[i] = abs
-	}
+}
 
-	root, err := goModCache()
-	if err != nil {
-		return err
-	}
-	c, err := openCache(root)
-	if err != nil {
-		return err
-	}
-
-	var dirs, zips int
-	var dirBytes, zipBytes int64
-	for _, v := range c.versions {
-		if v.dir != "" {
-			dirs++
-			dirBytes += v.dirSize
-		}
-		if v.zipSize > 0 {
-			zips++
-			zipBytes += v.zipSize
-		}
-	}
-	fmt.Printf("cache     %s\n", root)
-	fmt.Printf("versions  %d extracted (%s), %d zips (%s)\n", dirs, human(dirBytes), zips, human(zipBytes))
+func prune(roots []string, dry, verbose bool, minAge time.Duration) {
 	if len(roots) == 0 {
-		fmt.Println("\npass project roots to see what prune would remove: modvac scan ~/code")
-		return nil
+		die("prune needs project roots, e.g. modvac prune ~/code")
+	}
+	for _, r := range roots {
+		_, err := os.Stat(r)
+		check(err)
+	}
+	u := findUsed(roots)
+	if u.sums == 0 {
+		die("no go.sum files under", roots)
 	}
 
-	r, err := collectRefs(roots)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("in use    %d versions from %d go.sum files\n", len(r.full), r.sumFiles)
-
-	victims := plan(c, r, *minAge, time.Now())
+	c := loadCache(goModCache())
+	unused := findUnused(c, u, minAge)
 	var total int64
-	for _, v := range victims {
-		total += v.size()
+	for _, v := range unused {
+		total += v.size
 	}
 
-	if !prune {
-		fmt.Printf("prunable  %d versions, %s\n", len(victims), human(total))
-		if *verbose {
-			for _, v := range victims {
-				fmt.Printf("  %9s  %s\n", human(v.size()), v.mod)
-			}
+	fmt.Printf("%d versions in %s, %d used by %d go.sum files\n", len(c.vers), c.root, len(u.keep), u.sums)
+	for _, v := range unused {
+		if verbose {
+			fmt.Printf("%10s  %s\n", human(v.size), v.mod)
 		}
-		return nil
-	}
-
-	var freed int64
-	var removed int
-	for _, v := range victims {
-		if err := c.remove(v, r.goModOnly[v.mod]); err != nil {
-			fmt.Fprintf(os.Stderr, "modvac: %s: %v\n", v.mod, err)
-			continue
-		}
-		removed++
-		freed += v.size()
-		if *verbose {
-			fmt.Printf("  removed %9s  %s\n", human(v.size()), v.mod)
+		if !dry {
+			check(c.remove(v, u.keepMod[v.mod]))
 		}
 	}
-	fmt.Printf("removed   %d versions, freed %s\n", removed, human(freed))
-	return nil
+	verb := "removed"
+	if dry {
+		verb = "would remove"
+	}
+	fmt.Printf("%s %d versions, %s\n", verb, len(unused), human(total))
 }
 
-func runDedupe(args []string) error {
-	flags := flag.NewFlagSet("modvac dedupe", flag.ExitOnError)
-	dryRun := flags.Bool("n", false, "only report what would be reclaimed")
-	verbose := flags.Bool("v", false, "list every directory touched")
-	flags.Parse(args)
-
-	root, err := goModCache()
-	if err != nil {
-		return err
-	}
-	c, err := openCache(root)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("cache     %s\n", root)
-	return dedupe(c, *dryRun, *verbose)
-}
-
-func plan(c *cache, r *refs, minAge time.Duration, now time.Time) []*version {
+func findUnused(c *cache, u used, minAge time.Duration) []*version {
 	var out []*version
-	for mv, v := range c.versions {
-		if r.full[mv] || now.Sub(v.modTime) < minAge {
-			continue
+	for m, v := range c.vers {
+		if !u.keep[m] && time.Since(v.mtime) >= minAge {
+			out = append(out, v)
 		}
-		out = append(out, v)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].size() > out[j].size() })
+	sort.Slice(out, func(i, j int) bool { return out[i].size > out[j].size })
 	return out
 }
 
 func human(n int64) string {
 	switch {
+	case n < 0:
+		return "-" + human(-n)
 	case n >= 1e9:
 		return fmt.Sprintf("%.2f GB", float64(n)/1e9)
 	case n >= 1e6:
@@ -169,4 +102,15 @@ func human(n int64) string {
 		return fmt.Sprintf("%.1f KB", float64(n)/1e3)
 	}
 	return fmt.Sprintf("%d B", n)
+}
+
+func check(err error) {
+	if err != nil {
+		die(err)
+	}
+}
+
+func die(v ...any) {
+	fmt.Fprintln(os.Stderr, append([]any{"modvac:"}, v...)...)
+	os.Exit(1)
 }

@@ -2,8 +2,6 @@
 
 package main
 
-import "errors"
-
-func dedupe(c *cache, dryRun, verbose bool) error {
-	return errors.New("dedupe is only supported on macOS and Linux")
+func dedupe(c *cache, dry, verbose bool) {
+	die("dedupe needs macOS or Linux")
 }

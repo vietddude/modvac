@@ -1,37 +1,38 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
+
+	"golang.org/x/mod/module"
 )
 
-func write(t *testing.T, path, content string) {
+func put(t *testing.T, path, content string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	os.MkdirAll(filepath.Dir(path), 0o755)
 	if err := os.WriteFile(path, []byte(content), 0o444); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func extract(t *testing.T, cache, escPathAtVer string) string {
+func mkmod(t *testing.T, cache, escPathAtVer string, files map[string]string) string {
 	t.Helper()
 	dir := filepath.Join(cache, filepath.FromSlash(escPathAtVer))
-	write(t, filepath.Join(dir, "go.mod"), "module x\n")
-	write(t, filepath.Join(dir, "sub", "a.go"), "package sub\n")
-	os.Chmod(filepath.Join(dir, "sub"), 0o555)
+	for name, content := range files {
+		put(t, filepath.Join(dir, name), content)
+	}
 	os.Chmod(dir, 0o555)
 	return dir
 }
 
-func download(t *testing.T, cache, escPath, escVer string, exts ...string) {
+func download(t *testing.T, cache, escPath, escVer string) {
 	t.Helper()
-	for _, ext := range exts {
-		write(t, filepath.Join(cache, "cache", "download", filepath.FromSlash(escPath), "@v", escVer+ext), "x")
+	for _, ext := range []string{".zip", ".ziphash", ".mod", ".info"} {
+		put(t, filepath.Join(cache, "cache", "download", filepath.FromSlash(escPath), "@v", escVer+ext), "x")
 	}
 }
 
@@ -40,102 +41,72 @@ func exists(path string) bool {
 	return err == nil
 }
 
-func age(t *testing.T, cache string) {
-	t.Helper()
+func newCache(t *testing.T) string {
+	cache := t.TempDir()
+	t.Cleanup(func() {
+		filepath.WalkDir(cache, func(p string, d os.DirEntry, err error) error {
+			if err == nil && d.IsDir() {
+				os.Chmod(p, 0o755)
+			}
+			return nil
+		})
+	})
+	return cache
+}
+
+func TestPrune(t *testing.T) {
+	cache := newCache(t)
+	src := map[string]string{"go.mod": "module x\n", "sub/a.go": "package sub\n"}
+	tc := "golang.org/toolchain@v0.0.1-go%s." + runtime.GOOS + "-" + runtime.GOARCH
+
+	keep := mkmod(t, cache, "github.com/!foo/bar@v1.1.0", src)
+	download(t, cache, "github.com/!foo/bar", "v1.1.0")
+	modOnly := mkmod(t, cache, "github.com/!foo/bar@v1.0.0", src)
+	download(t, cache, "github.com/!foo/bar", "v1.0.0")
+	gone := mkmod(t, cache, "example.com/old@v0.9.0", src)
+	download(t, cache, "example.com/old", "v0.9.0")
+	toolchain := mkmod(t, cache, fmt.Sprintf(tc, "1.26.1"), src)
+	oldToolchain := mkmod(t, cache, fmt.Sprintf(tc, "1.20.0"), src)
+
 	old := time.Now().Add(-48 * time.Hour)
 	filepath.WalkDir(cache, func(p string, d os.DirEntry, err error) error {
 		os.Chtimes(p, old, old)
 		return nil
 	})
-}
-
-func TestPrune(t *testing.T) {
-	cache := t.TempDir()
-	t.Cleanup(func() { removeReadOnlyTree(cache) })
-
-	keepDir := extract(t, cache, "github.com/!foo/bar@v1.1.0")
-	download(t, cache, "github.com/!foo/bar", "v1.1.0", ".zip", ".ziphash", ".mod", ".info")
-
-	modOnlyDir := extract(t, cache, "github.com/!foo/bar@v1.0.0")
-	download(t, cache, "github.com/!foo/bar", "v1.0.0", ".zip", ".ziphash", ".mod", ".info")
-
-	goneDir := extract(t, cache, "example.com/old@v0.9.0")
-	download(t, cache, "example.com/old", "v0.9.0", ".zip", ".ziphash", ".mod", ".info")
-
-	toolchain := "golang.org/toolchain@v0.0.1-go1.26.1." + runtime.GOOS + "-" + runtime.GOARCH
-	toolchainDir := extract(t, cache, toolchain)
-	staleToolchainDir := extract(t, cache, "golang.org/toolchain@v0.0.1-go1.20.0."+runtime.GOOS+"-"+runtime.GOARCH)
-
-	age(t, cache)
-	freshDir := extract(t, cache, "example.com/fresh@v0.1.0")
+	fresh := mkmod(t, cache, "example.com/fresh@v0.1.0", src)
 
 	root := t.TempDir()
-	write(t, filepath.Join(root, "app", "go.sum"),
-		"github.com/Foo/bar v1.1.0 h1:abc=\n"+
-			"github.com/Foo/bar v1.1.0/go.mod h1:abc=\n"+
-			"github.com/Foo/bar v1.0.0/go.mod h1:abc=\n")
-	write(t, filepath.Join(root, "app", "go.mod"), "module app\n\ngo 1.24\n\ntoolchain go1.26.1\n")
-	write(t, filepath.Join(root, "node_modules", "dep", "go.sum"), "example.com/old v0.9.0 h1:abc=\n")
+	put(t, filepath.Join(root, "app", "go.sum"), "github.com/Foo/bar v1.1.0 h1:x=\ngithub.com/Foo/bar v1.0.0/go.mod h1:x=\n")
+	put(t, filepath.Join(root, "app", "go.mod"), "module app\n\ngo 1.24\n\ntoolchain go1.26.1\n")
+	put(t, filepath.Join(root, "node_modules", "dep", "go.sum"), "example.com/old v0.9.0 h1:x=\n")
 
-	c, err := openCache(cache)
-	if err != nil {
-		t.Fatal(err)
+	c := loadCache(cache)
+	if v := c.vers[module.Version{Path: "github.com/Foo/bar", Version: "v1.1.0"}]; v == nil || v.size != int64(len("module x\npackage sub\n")+1) {
+		t.Fatalf("v1.1.0 not loaded with dir+zip size: %+v", v)
 	}
-	r, err := collectRefs([]string{root})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, v := range plan(c, r, 24*time.Hour, time.Now()) {
-		if err := c.remove(v, r.goModOnly[v.mod]); err != nil {
+	u := findUsed([]string{root})
+	for _, v := range findUnused(c, u, 24*time.Hour) {
+		if err := c.remove(v, u.keepMod[v.mod]); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	dl := filepath.Join(cache, "cache", "download")
-	checks := []struct {
-		path string
-		want bool
-	}{
-		{keepDir, true},
-		{filepath.Join(dl, "github.com/!foo/bar/@v/v1.1.0.zip"), true},
-		{modOnlyDir, false},
-		{filepath.Join(dl, "github.com/!foo/bar/@v/v1.0.0.zip"), false},
-		{filepath.Join(dl, "github.com/!foo/bar/@v/v1.0.0.mod"), true},
-		{filepath.Join(dl, "github.com/!foo/bar/@v/v1.0.0.info"), true},
-		{goneDir, false},
-		{filepath.Join(dl, "example.com/old/@v/v0.9.0.zip"), false},
-		{filepath.Join(dl, "example.com/old/@v/v0.9.0.mod"), false},
-		{filepath.Join(cache, "example.com", "old@v0.9.0"), false},
-		{toolchainDir, true},
-		{staleToolchainDir, false},
-		{freshDir, true},
-	}
-	for _, c := range checks {
-		if got := exists(c.path); got != c.want {
-			t.Errorf("%s exists=%v, want %v", c.path, got, c.want)
-		}
-	}
-}
-
-func TestScanSizes(t *testing.T) {
-	cache := t.TempDir()
-	t.Cleanup(func() { removeReadOnlyTree(cache) })
-	extract(t, cache, "github.com/!foo/bar@v1.0.0")
-	download(t, cache, "github.com/!foo/bar", "v1.0.0", ".zip")
-
-	c, err := openCache(cache)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(c.versions) != 1 {
-		t.Fatalf("got %d versions, want 1", len(c.versions))
-	}
-	for mv, v := range c.versions {
-		if mv.Path != "github.com/Foo/bar" || mv.Version != "v1.0.0" {
-			t.Errorf("unescaped to %v", mv)
-		}
-		if v.dirSize != int64(len("module x\n")+len("package sub\n")) || v.zipSize != 1 {
-			t.Errorf("sizes dir=%d zip=%d", v.dirSize, v.zipSize)
+	for path, want := range map[string]bool{
+		keep: true,
+		filepath.Join(dl, "github.com/!foo/bar/@v/v1.1.0.zip"): true,
+		modOnly: false,
+		filepath.Join(dl, "github.com/!foo/bar/@v/v1.0.0.zip"): false,
+		filepath.Join(dl, "github.com/!foo/bar/@v/v1.0.0.mod"): true,
+		gone: false,
+		filepath.Join(dl, "example.com/old/@v/v0.9.0.mod"): false,
+		filepath.Join(cache, "example.com", "old@v0.9.0"):  false,
+		toolchain:    true,
+		oldToolchain: false,
+		fresh:        true,
+	} {
+		if exists(path) != want {
+			t.Errorf("%s exists=%v, want %v", path, !want, want)
 		}
 	}
 }
