@@ -19,6 +19,7 @@ import (
 type file struct {
 	rel    string
 	size   int64
+	alloc  int64
 	ino    uint64
 	mode   fs.FileMode
 	mtime  time.Time
@@ -82,6 +83,51 @@ func dedupe(root string, dry, verbose, onlyNew bool) {
 	}
 	check(ix.save(added, full, start.Add(-time.Minute)))
 	fmt.Printf("cloned %d files in %d versions, freed %s\n", len(jobs), len(dirs), human(freeBytes(root)-before))
+}
+
+func stats(root string) {
+	versions, files, apparent, onDisk := measure(root)
+	fmt.Printf("cache     %s\n", root)
+	fmt.Printf("modules   %d versions, %d files\n", versions, files)
+	fmt.Printf("du says   %s\n", human(apparent))
+	saved := apparent - onDisk
+	pct := 0.0
+	if apparent > 0 {
+		pct = 100 * float64(saved) / float64(apparent)
+	}
+	fmt.Printf("on disk   %s (dedupe saves %s, %.0f%%)\n", human(onDisk), human(saved), pct)
+}
+
+// du counts every clone in full; on disk counts unshared bytes plus each shared original (the index entry) once.
+func measure(root string) (versions, files int, apparent, onDisk int64) {
+	dirs := versionDirs(root)
+	lists := make([][]*file, len(dirs))
+	parallel(len(dirs), func(i int) { lists[i] = listFiles(root, dirs[i]) })
+	var all []*file
+	for _, l := range lists {
+		all = append(all, l...)
+	}
+	priv := make([]int64, len(all))
+	known := make([]bool, len(all))
+	parallel(len(all), func(i int) { priv[i], known[i] = privateSize(filepath.Join(root, all[i].rel)) })
+
+	shared := map[string]int64{}
+	for i, f := range all {
+		apparent += f.alloc
+		switch {
+		case !known[i]:
+			onDisk += f.alloc
+		case priv[i] == 0:
+			shared[f.rel] = f.alloc
+		default:
+			onDisk += priv[i]
+		}
+	}
+	for _, rel := range loadIndex(root).byHash {
+		onDisk += shared[rel]
+		delete(shared, rel)
+	}
+	return len(dirs), len(all), apparent, onDisk
 }
 
 // With full false, files already sharing their data are skipped unhashed: only a full run needs them as sources.
@@ -226,8 +272,11 @@ func listFiles(root, dir string) []*file {
 		if err != nil || info.Size() == 0 {
 			return nil
 		}
-		ino := uint64(info.Sys().(*syscall.Stat_t).Ino)
-		out = append(out, &file{rel: p[len(root)+1:], size: info.Size(), ino: ino, mode: info.Mode().Perm(), mtime: info.ModTime()})
+		st := info.Sys().(*syscall.Stat_t)
+		out = append(out, &file{
+			rel: p[len(root)+1:], size: info.Size(), alloc: int64(st.Blocks) * 512,
+			ino: uint64(st.Ino), mode: info.Mode().Perm(), mtime: info.ModTime(),
+		})
 		return nil
 	})
 	return out

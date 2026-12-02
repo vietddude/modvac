@@ -1,0 +1,47 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+        env:
+          MODVAC_REQUIRE_CLONE: "1"
+
+  linux:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        fs: [xfs, btrfs]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: sudo apt-get update -q && sudo apt-get install -yq xfsprogs btrfs-progs fish
+      - name: mount ${{ matrix.fs }} with reflink support
+        run: |
+          truncate -s 1G /tmp/fs.img
+          if [ "${{ matrix.fs }}" = xfs ]; then mkfs.xfs -q -m reflink=1 /tmp/fs.img; else mkfs.btrfs -q /tmp/fs.img; fi
+          sudo mkdir /mnt/fs
+          sudo mount -o loop /tmp/fs.img /mnt/fs
+          sudo chown "$USER" /mnt/fs
+      - run: go vet ./...
+      - run: go test -count=1 ./...
+        env:
+          TMPDIR: /mnt/fs
+          MODVAC_REQUIRE_CLONE: "1"
+      - name: shell hooks parse
+        run: |
+          go run . init > /tmp/init.sh && bash -n /tmp/init.sh
+          go run . init fish | fish --no-execute

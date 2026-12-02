@@ -15,6 +15,9 @@ func TestDedupe(t *testing.T) {
 	probe := filepath.Join(cache, "probe")
 	put(t, probe, "x")
 	if err := cloneFile(probe, probe+".clone"); err != nil {
+		if os.Getenv("MODVAC_REQUIRE_CLONE") != "" {
+			t.Fatal("clone failed where it must work:", err)
+		}
 		t.Skip("no clone support here:", err)
 	}
 	os.Remove(probe)
@@ -59,6 +62,11 @@ func TestDedupe(t *testing.T) {
 	dedupe(cache, false, false, true)
 	if n, ok := privateSize(filepath.Join(v25, "shared.go")); ok && n != 0 {
 		t.Errorf("-new did not clone v0.25.0 shared.go (%d private bytes)", n)
+	}
+	if _, ok := privateSize(filepath.Join(v25, "shared.go")); ok {
+		if _, _, apparent, onDisk := measure(cache); onDisk >= apparent {
+			t.Errorf("on disk %d should be below du's %d after dedupe", onDisk, apparent)
+		}
 	}
 	if strings.Contains(strings.Join(versionDirs(cache), " "), "modvac") {
 		t.Error("index dir listed as a module version")

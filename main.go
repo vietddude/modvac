@@ -18,9 +18,13 @@ const usage = `modvac: reclaim space in the Go module cache
   modvac dedupe [-n] [-v] [-new]
       store identical files once, as copy-on-write clones (APFS, btrfs, XFS)
 
-  modvac init
+  modvac stats
+      real disk use of the cache: du counts every clone in full
+
+  modvac init [fish]
       print a shell function that runs dedupe -new after every go command;
-      add eval "$(modvac init)" to ~/.zshrc or ~/.bashrc
+      add eval "$(modvac init)" to ~/.zshrc or ~/.bashrc,
+      or modvac init fish | source to ~/.config/fish/config.fish
 
   -n    dry run, only report
   -v    list each version or file
@@ -28,6 +32,15 @@ const usage = `modvac: reclaim space in the Go module cache
 `
 
 const shellInit = `go() { command go "$@"; local s=$?; (modvac dedupe -new >/dev/null 2>&1 &); return $s; }
+`
+
+const fishInit = `function go --wraps go
+    command go $argv
+    set -l s $status
+    command modvac dedupe -new >/dev/null 2>&1 &
+    disown
+    return $s
+end
 `
 
 func main() {
@@ -48,8 +61,14 @@ func main() {
 		prune(flags.Args(), *dry, *verbose, *minAge)
 	case "dedupe":
 		dedupe(goModCache(), *dry, *verbose, *onlyNew)
+	case "stats":
+		stats(goModCache())
 	case "init":
-		fmt.Print(shellInit)
+		if flags.Arg(0) == "fish" {
+			fmt.Print(fishInit)
+		} else {
+			fmt.Print(shellInit)
+		}
 	default:
 		flags.Usage()
 		os.Exit(2)
