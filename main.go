@@ -14,6 +14,7 @@ const usage = `modvac: reclaim space in the Go module cache
 usage:
   modvac scan  [-v] [-min-age 24h] [root ...]   report cache size and what prune would remove
   modvac prune [-v] [-min-age 24h] root ...     remove versions no go.sum under the roots uses
+  modvac dedupe [-n] [-v]                       store identical files once (APFS, btrfs, XFS clones)
 
 Every go.sum, go.work.sum, go.mod and go.work under the roots marks what to keep.
 `
@@ -29,6 +30,8 @@ func main() {
 		err = run(os.Args[2:], false)
 	case "prune":
 		err = run(os.Args[2:], true)
+	case "dedupe":
+		err = runDedupe(os.Args[2:])
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 	default:
@@ -124,6 +127,24 @@ func run(args []string, prune bool) error {
 	}
 	fmt.Printf("removed   %d versions, freed %s\n", removed, human(freed))
 	return nil
+}
+
+func runDedupe(args []string) error {
+	flags := flag.NewFlagSet("modvac dedupe", flag.ExitOnError)
+	dryRun := flags.Bool("n", false, "only report what would be reclaimed")
+	verbose := flags.Bool("v", false, "list every directory touched")
+	flags.Parse(args)
+
+	root, err := goModCache()
+	if err != nil {
+		return err
+	}
+	c, err := openCache(root)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("cache     %s\n", root)
+	return dedupe(c, *dryRun, *verbose)
 }
 
 func plan(c *cache, r *refs, minAge time.Duration, now time.Time) []*version {

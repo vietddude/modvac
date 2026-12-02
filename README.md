@@ -10,7 +10,17 @@ go install github.com/vietddude/modvac@latest
 modvac scan ~/code          # what would be removed
 modvac scan -v ~/code       # list every version
 modvac prune ~/code         # remove it
+modvac dedupe -n            # how much identical files waste
+modvac dedupe               # store each identical file once
 ```
+
+## What dedupe does
+
+Most files don't change between two versions of a module, yet Go stores every version as a full copy. `dedupe` hashes every file in the cache and turns each duplicate into a copy-on-write clone of one original (`clonefile` on APFS, `FICLONE` on btrfs/XFS). Paths, contents, modes and mtimes stay exactly the same, so `go build` and `go mod verify` see no difference; the duplicates just stop taking space.
+
+On a 1.2 GB `golang.org/x` cache it freed 1.04 GB. On macOS, files that already share their data with a clone are skipped, so re-running only touches newly downloaded versions.
+
+Each swap is a clone to a temp file plus an atomic rename, so a build running at the same time sees either the old file or the clone, never a partial one.
 
 ## What prune removes
 
