@@ -66,6 +66,8 @@ func TestPrune(t *testing.T) {
 	download(t, cache, "github.com/!foo/bar", "v1.0.0")
 	secret := mkmod(t, cache, "github.com/acme/secret@v1.0.0", src)
 	gone := mkmod(t, cache, "example.com/old@v0.9.0", src)
+	required := mkmod(t, cache, "example.com/new@v0.2.0", src)
+	replaced := mkmod(t, cache, "example.com/fork@v1.0.1", src)
 	download(t, cache, "example.com/old", "v0.9.0")
 	toolchain := mkmod(t, cache, fmt.Sprintf(tc, "1.26.1"), src)
 	oldToolchain := mkmod(t, cache, fmt.Sprintf(tc, "1.20.0"), src)
@@ -79,7 +81,8 @@ func TestPrune(t *testing.T) {
 
 	root := t.TempDir()
 	put(t, filepath.Join(root, "app", "go.sum"), "github.com/Foo/bar v1.1.0 h1:x=\ngithub.com/Foo/bar v1.0.0/go.mod h1:x=\n")
-	put(t, filepath.Join(root, "app", "go.mod"), "module app\n\ngo 1.24\n\ntoolchain go1.26.1\n")
+	put(t, filepath.Join(root, "app", "go.mod"), "module app\n\ngo 1.24\n\ntoolchain go1.26.1\n\n"+
+		"require (\n\texample.com/new v0.2.0\n)\n\nreplace example.com/up => example.com/fork v1.0.1\n")
 	put(t, filepath.Join(root, "node_modules", "dep", "go.sum"), "example.com/old v0.9.0 h1:x=\n")
 	put(t, filepath.Join(cache, "example.com", "go.sum"), "example.com/old v0.9.0 h1:x=\n")
 
@@ -113,6 +116,8 @@ func TestPrune(t *testing.T) {
 		oldToolchain: false,
 		fresh:        true,
 		secret:       true,
+		required:     true,
+		replaced:     true,
 	} {
 		if exists(path) != want {
 			t.Errorf("%s exists=%v, want %v", path, !want, want)

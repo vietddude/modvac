@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
 )
 
@@ -168,9 +169,9 @@ func findUsed(roots, skip []string) used {
 			switch d.Name() {
 			case "go.sum", "go.work.sum":
 				u.sums++
-				u.read(p, true)
+				u.readSum(p)
 			case "go.mod", "go.work":
-				u.read(p, false)
+				u.readMod(p)
 			}
 			return nil
 		})
@@ -178,33 +179,65 @@ func findUsed(roots, skip []string) used {
 	return u
 }
 
-func (u *used) read(path string, isSum bool) {
+func (u *used) readSum(path string) {
 	data, _ := os.ReadFile(path)
 	for line := range strings.Lines(string(data)) {
 		f := strings.Fields(line)
 		if len(f) < 2 {
 			continue
 		}
-		if isSum {
-			if ver, ok := strings.CutSuffix(f[1], "/go.mod"); ok {
-				u.keepMod[module.Version{Path: f[0], Version: ver}] = true
-			} else {
-				u.keep[module.Version{Path: f[0], Version: f[1]}] = true
-			}
-			continue
+		if ver, ok := strings.CutSuffix(f[1], "/go.mod"); ok {
+			u.keepMod[module.Version{Path: f[0], Version: ver}] = true
+		} else {
+			u.keep[module.Version{Path: f[0], Version: f[1]}] = true
 		}
-		name := ""
-		switch f[0] {
-		case "go":
-			name = "go" + f[1]
-		case "toolchain":
-			name = f[1]
-		default:
-			continue
-		}
-		ver := "v0.0.1-" + name + "." + runtime.GOOS + "-" + runtime.GOARCH
-		u.keep[module.Version{Path: "golang.org/toolchain", Version: ver}] = true
 	}
+}
+
+// go.mod requires count too: a fresh go get may not have reached go.sum through a build yet.
+func (u *used) readMod(path string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var goStmt *modfile.Go
+	var toolchain *modfile.Toolchain
+	if filepath.Base(path) == "go.work" {
+		f, err := modfile.ParseWork(path, data, nil)
+		if err != nil {
+			return
+		}
+		goStmt, toolchain = f.Go, f.Toolchain
+	} else {
+		// Parse sees replace and toolchain; ParseLax drops them but tolerates directives x/mod doesn't know yet.
+		f, err := modfile.Parse(path, data, nil)
+		if err != nil {
+			f, err = modfile.ParseLax(path, data, nil)
+		}
+		if err != nil {
+			return
+		}
+		for _, r := range f.Require {
+			u.keep[r.Mod] = true
+		}
+		for _, r := range f.Replace {
+			if r.New.Version != "" {
+				u.keep[r.New] = true
+			}
+		}
+		goStmt, toolchain = f.Go, f.Toolchain
+	}
+	if goStmt != nil {
+		u.keepToolchain("go" + goStmt.Version)
+	}
+	if toolchain != nil {
+		u.keepToolchain(toolchain.Name)
+	}
+}
+
+func (u *used) keepToolchain(name string) {
+	ver := "v0.0.1-" + name + "." + runtime.GOOS + "-" + runtime.GOARCH
+	u.keep[module.Version{Path: "golang.org/toolchain", Version: ver}] = true
 }
 
 func dirSize(dir string) int64 {

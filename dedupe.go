@@ -126,6 +126,8 @@ func measure(root string) (versions, files int, apparent, onDisk int64) {
 			onDisk += f.alloc
 		case priv[i] > 0:
 			onDisk += priv[i]
+		case f.hash == "":
+			onDisk += f.alloc
 		case !counted[f.hash]:
 			counted[f.hash] = true
 			onDisk += f.alloc
@@ -195,18 +197,34 @@ func cloneOver(root string, j clone) error {
 	if err := cloneFile(filepath.Join(root, j.src), tmp); err != nil {
 		return fmt.Errorf("clone %s: %w (needs APFS, btrfs or XFS)", j.dst.rel, err)
 	}
-	os.Chmod(tmp, j.dst.mode)
-	os.Chtimes(tmp, j.dst.mtime, j.dst.mtime)
+	if err := os.Chmod(tmp, j.dst.mode); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Chtimes(tmp, j.dst.mtime, j.dst.mtime); err != nil {
+		os.Remove(tmp)
+		return err
+	}
 
 	dir := filepath.Dir(dst)
 	info, err := os.Stat(dir)
+	if err == nil {
+		err = os.Chmod(dir, info.Mode().Perm()|0o200)
+	}
 	if err != nil {
+		os.Remove(tmp)
 		return err
 	}
-	os.Chmod(dir, info.Mode().Perm()|0o200)
 	err = os.Rename(tmp, dst)
-	os.Chmod(dir, info.Mode().Perm())
-	os.Chtimes(dir, info.ModTime(), info.ModTime())
+	if e := os.Chmod(dir, info.Mode().Perm()); err == nil {
+		err = e
+	}
+	if e := os.Chtimes(dir, info.ModTime(), info.ModTime()); err == nil {
+		err = e
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
 	return err
 }
 
