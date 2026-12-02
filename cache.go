@@ -202,12 +202,13 @@ func (u *used) readMod(path string) {
 	}
 	var goStmt *modfile.Go
 	var toolchain *modfile.Toolchain
+	var replace []*modfile.Replace
 	if filepath.Base(path) == "go.work" {
 		f, err := modfile.ParseWork(path, data, nil)
 		if err != nil {
 			return
 		}
-		goStmt, toolchain = f.Go, f.Toolchain
+		goStmt, toolchain, replace = f.Go, f.Toolchain, f.Replace
 	} else {
 		// Parse sees replace and toolchain; ParseLax drops them but tolerates directives x/mod doesn't know yet.
 		f, err := modfile.Parse(path, data, nil)
@@ -220,12 +221,12 @@ func (u *used) readMod(path string) {
 		for _, r := range f.Require {
 			u.keep[r.Mod] = true
 		}
-		for _, r := range f.Replace {
-			if r.New.Version != "" {
-				u.keep[r.New] = true
-			}
+		goStmt, toolchain, replace = f.Go, f.Toolchain, f.Replace
+	}
+	for _, r := range replace {
+		if r.New.Version != "" {
+			u.keep[r.New] = true
 		}
-		goStmt, toolchain = f.Go, f.Toolchain
 	}
 	if goStmt != nil {
 		u.keepToolchain("go" + goStmt.Version)
