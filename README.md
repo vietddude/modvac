@@ -31,13 +31,13 @@ brew install vietddude/tap/modvac
 go install github.com/vietddude/modvac@latest
 ```
 
-Prebuilt binaries for macOS and Linux (amd64, arm64) are on the [releases page](https://github.com/vietddude/modvac/releases).
+Prebuilt binaries for macOS and Linux (amd64, arm64) are on the [releases page](https://github.com/vietddude/modvac/releases). Building from source needs Go 1.26 or newer; `go install` fetches it for you if yours is older.
 
 ## prune
 
 Every `go.sum`, `go.work.sum`, `go.mod` and `go.work` under the roots marks what is in use; the default root is your home folder, minus the module cache itself, `~/Library` and `~/.Trash`. Every other version loses its extracted directory and its `.zip`. Its `.mod` and `.info` stay when some `go.sum` still lists the version's `/go.mod`, since Go reads those during version resolution.
 
-Anything removed is downloaded again, and checked against `go.sum`, by the next `go build` that needs it. Versions touched in the last 24h are kept (`-min-age`), and `node_modules`, `Pods` and `.git` are skipped.
+Anything removed is downloaded again, and checked against `go.sum`, by the next `go build` that needs it. That only holds for modules a proxy serves: the proxy keeps copies even of deleted repos. Modules Go fetches directly (`GOPRIVATE`, `GONOPROXY`, or no proxy in `GOPROXY`) are gone for good if their repo or tag is, so prune keeps them unless you pass `-private`. Versions touched in the last 24h are kept (`-min-age`), and `node_modules`, `Pods` and `.git` are skipped.
 
 ## dedupe
 

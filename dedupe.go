@@ -98,7 +98,8 @@ func stats(root string) {
 	fmt.Printf("on disk   %s (dedupe saves %s, %.0f%%)\n", human(onDisk), human(saved), pct)
 }
 
-// du counts every clone in full; on disk counts unshared bytes plus each shared original (the index entry) once.
+// du counts every clone in full; on disk counts unshared bytes, plus each shared content once (by hash, not
+// the index, which loses sources when prune deletes them).
 func measure(root string) (versions, files int, apparent, onDisk int64) {
 	dirs := versionDirs(root)
 	lists := make([][]*file, len(dirs))
@@ -109,23 +110,26 @@ func measure(root string) (versions, files int, apparent, onDisk int64) {
 	}
 	priv := make([]int64, len(all))
 	known := make([]bool, len(all))
-	parallel(len(all), func(i int) { priv[i], known[i] = privateSize(filepath.Join(root, all[i].rel)) })
+	parallel(len(all), func(i int) {
+		p := filepath.Join(root, all[i].rel)
+		priv[i], known[i] = privateSize(p)
+		if known[i] && priv[i] == 0 {
+			all[i].hash = hashFile(p)
+		}
+	})
 
-	shared := map[string]int64{}
+	counted := map[string]bool{}
 	for i, f := range all {
 		apparent += f.alloc
 		switch {
 		case !known[i]:
 			onDisk += f.alloc
-		case priv[i] == 0:
-			shared[f.rel] = f.alloc
-		default:
+		case priv[i] > 0:
 			onDisk += priv[i]
+		case !counted[f.hash]:
+			counted[f.hash] = true
+			onDisk += f.alloc
 		}
-	}
-	for _, rel := range loadIndex(root).byHash {
-		onDisk += shared[rel]
-		delete(shared, rel)
 	}
 	return len(dirs), len(all), apparent, onDisk
 }
@@ -205,8 +209,6 @@ func cloneOver(root string, j clone) error {
 	os.Chtimes(dir, info.ModTime(), info.ModTime())
 	return err
 }
-
-func indexDir(root string) string { return filepath.Join(root, "cache", "modvac") }
 
 func loadIndex(root string) *index {
 	ix := &index{root: root, byHash: map[string]string{}}

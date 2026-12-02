@@ -11,9 +11,10 @@ import (
 
 const usage = `modvac: reclaim space in the Go module cache
 
-  modvac prune [-n] [-v] [-min-age 24h] [root ...]
+  modvac prune [-n] [-v] [-min-age 24h] [-private] [root ...]
       remove versions that no go.sum, go.work.sum, go.mod or go.work under the roots
-      (default: your home folder) uses
+      (default: your home folder) uses; modules GOPROXY doesn't serve (GOPRIVATE,
+      GONOPROXY) are kept unless -private, since they may not download again
 
   modvac dedupe [-n] [-v] [-new]
       store identical files once, as copy-on-write clones (APFS, btrfs, XFS)
@@ -49,6 +50,7 @@ func main() {
 	dry := flags.Bool("n", false, "")
 	verbose := flags.Bool("v", false, "")
 	onlyNew := flags.Bool("new", false, "")
+	private := flags.Bool("private", false, "")
 	minAge := flags.Duration("min-age", 24*time.Hour, "")
 	if len(os.Args) < 2 {
 		flags.Usage()
@@ -58,7 +60,7 @@ func main() {
 
 	switch os.Args[1] {
 	case "prune":
-		prune(flags.Args(), *dry, *verbose, *minAge)
+		prune(flags.Args(), *dry, *verbose, *private, *minAge)
 	case "dedupe":
 		dedupe(goModCache(), *dry, *verbose, *onlyNew)
 	case "stats":
@@ -75,7 +77,7 @@ func main() {
 	}
 }
 
-func prune(roots []string, dry, verbose bool, minAge time.Duration) {
+func prune(roots []string, dry, verbose, private bool, minAge time.Duration) {
 	home, err := os.UserHomeDir()
 	check(err)
 	if len(roots) == 0 {
@@ -95,7 +97,9 @@ func prune(roots []string, dry, verbose bool, minAge time.Duration) {
 	}
 
 	c := loadCache(root)
-	unused := findUnused(c, u, minAge)
+	viaProxy := proxyFilter()
+	refetchable := func(path string) bool { return private || viaProxy(path) }
+	unused, keptPrivate := findUnused(c, u, minAge, refetchable)
 	var total int64
 	for _, v := range unused {
 		total += v.size
@@ -115,17 +119,27 @@ func prune(roots []string, dry, verbose bool, minAge time.Duration) {
 		verb = "would remove"
 	}
 	fmt.Printf("%s %d versions, %s\n", verb, len(unused), human(total))
+	if keptPrivate > 0 {
+		fmt.Printf("kept %d unused versions GOPROXY doesn't serve; -private prunes them too, if their repos still exist\n", keptPrivate)
+	}
+	if len(unused) > 0 && !dry {
+		os.Remove(filepath.Join(indexDir(root), "stamp"))
+	}
 }
 
-func findUnused(c *cache, u used, minAge time.Duration) []*version {
-	var out []*version
+func findUnused(c *cache, u used, minAge time.Duration, refetchable func(string) bool) (out []*version, keptPrivate int) {
 	for m, v := range c.vers {
-		if !u.keep[m] && time.Since(v.mtime) >= minAge {
-			out = append(out, v)
+		if u.keep[m] || time.Since(v.mtime) < minAge {
+			continue
 		}
+		if !refetchable(m.Path) {
+			keptPrivate++
+			continue
+		}
+		out = append(out, v)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].size > out[j].size })
-	return out
+	return out, keptPrivate
 }
 
 func human(n int64) string {

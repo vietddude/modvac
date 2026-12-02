@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -63,6 +64,7 @@ func TestPrune(t *testing.T) {
 	download(t, cache, "github.com/!foo/bar", "v1.1.0")
 	modOnly := mkmod(t, cache, "github.com/!foo/bar@v1.0.0", src)
 	download(t, cache, "github.com/!foo/bar", "v1.0.0")
+	secret := mkmod(t, cache, "github.com/acme/secret@v1.0.0", src)
 	gone := mkmod(t, cache, "example.com/old@v0.9.0", src)
 	download(t, cache, "example.com/old", "v0.9.0")
 	toolchain := mkmod(t, cache, fmt.Sprintf(tc, "1.26.1"), src)
@@ -86,7 +88,12 @@ func TestPrune(t *testing.T) {
 		t.Fatalf("v1.1.0 not loaded with dir+zip size: %+v", v)
 	}
 	u := findUsed([]string{root, cache}, []string{cache})
-	for _, v := range findUnused(c, u, 24*time.Hour) {
+	public := func(path string) bool { return !strings.HasPrefix(path, "github.com/acme/") }
+	unused, keptPrivate := findUnused(c, u, 24*time.Hour, public)
+	if keptPrivate != 1 {
+		t.Errorf("kept %d private versions, want 1", keptPrivate)
+	}
+	for _, v := range unused {
 		if err := c.remove(v, u.keepMod[v.mod]); err != nil {
 			t.Fatal(err)
 		}
@@ -105,6 +112,7 @@ func TestPrune(t *testing.T) {
 		toolchain:    true,
 		oldToolchain: false,
 		fresh:        true,
+		secret:       true,
 	} {
 		if exists(path) != want {
 			t.Errorf("%s exists=%v, want %v", path, !want, want)

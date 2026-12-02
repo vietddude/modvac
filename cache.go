@@ -33,10 +33,25 @@ type used struct {
 	sums    int
 }
 
-func goModCache() string {
-	out, err := exec.Command("go", "env", "GOMODCACHE").Output()
+func goEnv(key string) string {
+	out, err := exec.Command("go", "env", key).Output()
 	check(err)
 	return strings.TrimSpace(string(out))
+}
+
+func goModCache() string { return goEnv("GOMODCACHE") }
+
+func indexDir(root string) string { return filepath.Join(root, "cache", "modvac") }
+
+// After prune a module downloads again only through a real proxy, which keeps copies even of
+// deleted repos; direct modules (GONOPROXY, GOPRIVATE) die with their repo.
+func proxyFilter() func(path string) bool {
+	noProxy := goEnv("GONOPROXY")
+	hasProxy := false
+	for _, p := range strings.FieldsFunc(goEnv("GOPROXY"), func(r rune) bool { return r == ',' || r == '|' }) {
+		hasProxy = hasProxy || strings.HasPrefix(p, "https://") || strings.HasPrefix(p, "http://")
+	}
+	return func(path string) bool { return hasProxy && !module.MatchPrefixPatterns(noProxy, path) }
 }
 
 func versionDirs(root string) []string {
