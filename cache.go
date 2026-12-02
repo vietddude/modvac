@@ -20,6 +20,7 @@ type version struct {
 	escVer  string
 	dir     string
 	size    int64
+	zipSize int64
 	mtime   time.Time
 }
 
@@ -40,7 +41,8 @@ func goEnv(key string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func goModCache() string { return goEnv("GOMODCACHE") }
+// Cleaned: a trailing slash would shift every path cut from it by one byte.
+func goModCache() string { return filepath.Clean(goEnv("GOMODCACHE")) }
 
 func indexDir(root string) string { return filepath.Join(root, "cache", "modvac") }
 
@@ -96,7 +98,8 @@ func loadCache(root string) *cache {
 		}
 		if v := c.add(filepath.ToSlash(modDir[len(dl)+1:]), strings.TrimSuffix(d.Name(), ".zip"), p); v != nil {
 			if info, err := d.Info(); err == nil {
-				v.size += info.Size()
+				v.zipSize = info.Size()
+				v.size = info.Size()
 			}
 		}
 		return nil
@@ -192,44 +195,35 @@ func (u *used) readSum(path string) {
 }
 
 // go.mod requires count too: a fresh go get may not have reached go.sum through a build yet.
+// replace, go and toolchain lines are read by hand, in go.mod and go.work alike: ParseLax drops them,
+// and strict Parse fails on directives x/mod doesn't know yet.
 func (u *used) readMod(path string) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return
 	}
-	var goStmt *modfile.Go
-	var toolchain *modfile.Toolchain
-	var replace []*modfile.Replace
-	if filepath.Base(path) == "go.work" {
-		f, err := modfile.ParseWork(path, data, nil)
-		if err != nil {
-			return
-		}
-		goStmt, toolchain, replace = f.Go, f.Toolchain, f.Replace
-	} else {
-		// Parse sees replace and toolchain; ParseLax drops them but tolerates directives x/mod doesn't know yet.
-		f, err := modfile.Parse(path, data, nil)
-		if err != nil {
-			f, err = modfile.ParseLax(path, data, nil)
-		}
-		if err != nil {
-			return
-		}
-		for _, r := range f.Require {
-			u.keep[r.Mod] = true
-		}
-		goStmt, toolchain, replace = f.Go, f.Toolchain, f.Replace
-	}
-	for _, r := range replace {
-		if r.New.Version != "" {
-			u.keep[r.New] = true
+	if filepath.Base(path) == "go.mod" {
+		if f, err := modfile.ParseLax(path, data, nil); err == nil {
+			for _, r := range f.Require {
+				u.keep[r.Mod] = true
+			}
 		}
 	}
-	if goStmt != nil {
-		u.keepToolchain("go" + goStmt.Version)
-	}
-	if toolchain != nil {
-		u.keepToolchain(toolchain.Name)
+	for line := range strings.Lines(string(data)) {
+		line, _, _ = strings.Cut(line, "//")
+		if _, rhs, ok := strings.Cut(line, "=>"); ok {
+			if f := strings.Fields(rhs); len(f) == 2 {
+				u.keep[module.Version{Path: f[0], Version: f[1]}] = true
+			}
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) == 2 && f[0] == "go" {
+			u.keepToolchain("go" + f[1])
+		}
+		if len(f) == 2 && f[0] == "toolchain" {
+			u.keepToolchain(f[1])
+		}
 	}
 }
 
@@ -242,7 +236,7 @@ func (u *used) keepToolchain(name string) {
 func addDirSizes(vs []*version) {
 	parallel(len(vs), func(i int) {
 		if vs[i].dir != "" {
-			vs[i].size += dirSize(vs[i].dir)
+			vs[i].size = vs[i].zipSize + dirSize(vs[i].dir)
 		}
 	})
 }

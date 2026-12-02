@@ -9,3 +9,5 @@ func dedupe(root string, dry, verbose, onlyNew bool) {
 func stats(root string) {
 	die("stats needs macOS or Linux")
 }
+
+func lock(root string) (func(), bool) { return func() {}, true }

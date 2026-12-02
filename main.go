@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strings"
 	"time"
 )
 
@@ -78,19 +77,23 @@ func main() {
 	}
 }
 
+// Folders in home that hold tool state, never projects, and are slow to walk. Other hidden folders can
+// hold projects (~/.go/src, agent worktrees), so they are searched.
+var toolDirs = []string{
+	"Library", ".Trash", ".cache", ".npm", ".bun", ".gradle", ".android", ".m2",
+	".cargo", ".rustup", ".rbenv", ".pyenv", ".nvm", ".docker",
+	".local/share/cargo", ".local/share/rustup", ".local/share/Trash",
+}
+
 func prune(roots []string, dry, verbose, private bool, minAge time.Duration) {
 	home, err := os.UserHomeDir()
 	check(err)
-	skip := []string{filepath.Join(home, "Library")}
 	if len(roots) == 0 {
 		roots = []string{home}
-		// Hidden folders in home hold tool state (.gradle, .local, .rbenv...), not projects.
-		entries, _ := os.ReadDir(home)
-		for _, e := range entries {
-			if e.IsDir() && strings.HasPrefix(e.Name(), ".") {
-				skip = append(skip, filepath.Join(home, e.Name()))
-			}
-		}
+	}
+	var skip []string
+	for _, d := range toolDirs {
+		skip = append(skip, filepath.Join(home, d))
 	}
 	for i, r := range roots {
 		abs, err := filepath.Abs(r)
@@ -105,6 +108,13 @@ func prune(roots []string, dry, verbose, private bool, minAge time.Duration) {
 		die("no go.sum files under", roots)
 	}
 
+	if !dry {
+		unlock, ok := lock(root)
+		if !ok {
+			die("modvac dedupe is running on this cache; try again when it finishes")
+		}
+		defer unlock()
+	}
 	c := loadCache(root)
 	viaProxy := proxyFilter()
 	refetchable := func(path string) bool { return private || viaProxy(path) }

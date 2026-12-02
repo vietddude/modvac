@@ -69,6 +69,8 @@ func TestPrune(t *testing.T) {
 	required := mkmod(t, cache, "example.com/new@v0.2.0", src)
 	replaced := mkmod(t, cache, "example.com/fork@v1.0.1", src)
 	workReplaced := mkmod(t, cache, "example.com/workfork@v2.0.0", src)
+	futureReplaced := mkmod(t, cache, "example.com/futurefork@v3.0.0", src)
+	futureRequired := mkmod(t, cache, "example.com/futuredep@v0.3.0", src)
 	download(t, cache, "example.com/old", "v0.9.0")
 	toolchain := mkmod(t, cache, fmt.Sprintf(tc, "1.26.1"), src)
 	oldToolchain := mkmod(t, cache, fmt.Sprintf(tc, "1.20.0"), src)
@@ -85,6 +87,8 @@ func TestPrune(t *testing.T) {
 	put(t, filepath.Join(root, "app", "go.mod"), "module app\n\ngo 1.24\n\ntoolchain go1.26.1\n\n"+
 		"require (\n\texample.com/new v0.2.0\n)\n\nreplace example.com/up => example.com/fork v1.0.1\n")
 	put(t, filepath.Join(root, "go.work"), "go 1.24\n\nuse ./app\n\nreplace example.com/lib => example.com/workfork v2.0.0\n")
+	put(t, filepath.Join(root, "future", "go.mod"), "module future\n\ngo 1.24\n\nfrobnicate on\n\n"+
+		"require example.com/futuredep v0.3.0\n\nreplace example.com/x => example.com/futurefork v3.0.0 // fork\n")
 	put(t, filepath.Join(root, "node_modules", "dep", "go.sum"), "example.com/old v0.9.0 h1:x=\n")
 	put(t, filepath.Join(cache, "example.com", "go.sum"), "example.com/old v0.9.0 h1:x=\n")
 
@@ -93,6 +97,7 @@ func TestPrune(t *testing.T) {
 	if v == nil || v.size != 1 {
 		t.Fatalf("v1.1.0 should load with its zip size only: %+v", v)
 	}
+	addDirSizes([]*version{v})
 	addDirSizes([]*version{v})
 	if v.size != int64(len("module x\npackage sub\n")+1) {
 		t.Fatalf("v1.1.0 dir+zip size = %d", v.size)
@@ -119,16 +124,36 @@ func TestPrune(t *testing.T) {
 		gone: false,
 		filepath.Join(dl, "example.com/old/@v/v0.9.0.mod"): false,
 		filepath.Join(cache, "example.com", "old@v0.9.0"):  false,
-		toolchain:    true,
-		oldToolchain: false,
-		fresh:        true,
-		secret:       true,
-		required:     true,
-		replaced:     true,
-		workReplaced: true,
+		toolchain:      true,
+		oldToolchain:   false,
+		fresh:          true,
+		secret:         true,
+		required:       true,
+		replaced:       true,
+		workReplaced:   true,
+		futureReplaced: true,
+		futureRequired: true,
 	} {
 		if exists(path) != want {
 			t.Errorf("%s exists=%v, want %v", path, !want, want)
+		}
+	}
+}
+
+func TestGoModCacheTrailingSlash(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("GOMODCACHE", dir+"/")
+	if got := goModCache(); got != dir {
+		t.Errorf("goModCache() = %q, want %q", got, dir)
+	}
+}
+
+func TestToolDirsKeepProjectFolders(t *testing.T) {
+	for _, d := range toolDirs {
+		for _, project := range []string{".go", ".codex", ".cursor", ".claude", ".config", ".local", ".ghq", ".gvm"} {
+			if d == project {
+				t.Errorf("%s can hold Go projects and must not be skipped", d)
+			}
 		}
 	}
 }
