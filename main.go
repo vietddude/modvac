@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -80,8 +81,16 @@ func main() {
 func prune(roots []string, dry, verbose, private bool, minAge time.Duration) {
 	home, err := os.UserHomeDir()
 	check(err)
+	skip := []string{filepath.Join(home, "Library")}
 	if len(roots) == 0 {
 		roots = []string{home}
+		// Hidden folders in home hold tool state (.gradle, .local, .rbenv...), not projects.
+		entries, _ := os.ReadDir(home)
+		for _, e := range entries {
+			if e.IsDir() && strings.HasPrefix(e.Name(), ".") {
+				skip = append(skip, filepath.Join(home, e.Name()))
+			}
+		}
 	}
 	for i, r := range roots {
 		abs, err := filepath.Abs(r)
@@ -91,7 +100,7 @@ func prune(roots []string, dry, verbose, private bool, minAge time.Duration) {
 		roots[i] = abs
 	}
 	root := goModCache()
-	u := findUsed(roots, []string{root, filepath.Join(home, "Library"), filepath.Join(home, ".Trash")})
+	u := findUsed(roots, append(skip, root))
 	if u.sums == 0 {
 		die("no go.sum files under", roots)
 	}
@@ -138,6 +147,7 @@ func findUnused(c *cache, u used, minAge time.Duration, refetchable func(string)
 		}
 		out = append(out, v)
 	}
+	addDirSizes(out)
 	sort.Slice(out, func(i, j int) bool { return out[i].size > out[j].size })
 	return out, keptPrivate
 }

@@ -89,8 +89,13 @@ func TestPrune(t *testing.T) {
 	put(t, filepath.Join(cache, "example.com", "go.sum"), "example.com/old v0.9.0 h1:x=\n")
 
 	c := loadCache(cache)
-	if v := c.vers[module.Version{Path: "github.com/Foo/bar", Version: "v1.1.0"}]; v == nil || v.size != int64(len("module x\npackage sub\n")+1) {
-		t.Fatalf("v1.1.0 not loaded with dir+zip size: %+v", v)
+	v := c.vers[module.Version{Path: "github.com/Foo/bar", Version: "v1.1.0"}]
+	if v == nil || v.size != 1 {
+		t.Fatalf("v1.1.0 should load with its zip size only: %+v", v)
+	}
+	addDirSizes([]*version{v})
+	if v.size != int64(len("module x\npackage sub\n")+1) {
+		t.Fatalf("v1.1.0 dir+zip size = %d", v.size)
 	}
 	u := findUsed([]string{root, cache}, []string{cache})
 	public := func(path string) bool { return !strings.HasPrefix(path, "github.com/acme/") }

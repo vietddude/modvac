@@ -77,16 +77,13 @@ func versionDirs(root string) []string {
 func loadCache(root string) *cache {
 	c := &cache{root, map[module.Version]*version{}}
 
-	var extracted []*version
 	for _, dir := range versionDirs(root) {
 		rel := filepath.ToSlash(dir[len(root)+1:])
 		i := strings.LastIndexByte(rel, '@')
 		if v := c.add(rel[:i], rel[i+1:], dir); v != nil {
 			v.dir = dir
-			extracted = append(extracted, v)
 		}
 	}
-	parallel(len(extracted), func(i int) { extracted[i].size += dirSize(extracted[i].dir) })
 
 	dl := filepath.Join(root, "cache", "download")
 	filepath.WalkDir(dl, func(p string, d fs.DirEntry, err error) error {
@@ -239,6 +236,15 @@ func (u *used) readMod(path string) {
 func (u *used) keepToolchain(name string) {
 	ver := "v0.0.1-" + name + "." + runtime.GOOS + "-" + runtime.GOARCH
 	u.keep[module.Version{Path: "golang.org/toolchain", Version: ver}] = true
+}
+
+// Sizing walks every file, so it runs only for the versions prune is about to report.
+func addDirSizes(vs []*version) {
+	parallel(len(vs), func(i int) {
+		if vs[i].dir != "" {
+			vs[i].size += dirSize(vs[i].dir)
+		}
+	})
 }
 
 func dirSize(dir string) int64 {
