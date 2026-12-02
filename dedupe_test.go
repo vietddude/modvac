@@ -23,7 +23,8 @@ func TestDedupe(t *testing.T) {
 	os.Remove(probe)
 	os.Remove(probe + ".clone")
 
-	shared := "package text // same in every version\n"
+	// Bigger than btrfs's 2 KB inline limit: inline data lives in metadata and can never be shared.
+	shared := "package text\n" + strings.Repeat("// same in every version\n", 400)
 	mtime := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
 	text := func(ver string) string {
 		dir := mkmod(t, cache, "golang.org/x/text@"+ver, map[string]string{
