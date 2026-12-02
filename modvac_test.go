@@ -79,12 +79,13 @@ func TestPrune(t *testing.T) {
 	put(t, filepath.Join(root, "app", "go.sum"), "github.com/Foo/bar v1.1.0 h1:x=\ngithub.com/Foo/bar v1.0.0/go.mod h1:x=\n")
 	put(t, filepath.Join(root, "app", "go.mod"), "module app\n\ngo 1.24\n\ntoolchain go1.26.1\n")
 	put(t, filepath.Join(root, "node_modules", "dep", "go.sum"), "example.com/old v0.9.0 h1:x=\n")
+	put(t, filepath.Join(cache, "example.com", "go.sum"), "example.com/old v0.9.0 h1:x=\n")
 
 	c := loadCache(cache)
 	if v := c.vers[module.Version{Path: "github.com/Foo/bar", Version: "v1.1.0"}]; v == nil || v.size != int64(len("module x\npackage sub\n")+1) {
 		t.Fatalf("v1.1.0 not loaded with dir+zip size: %+v", v)
 	}
-	u := findUsed([]string{root})
+	u := findUsed([]string{root, cache}, []string{cache})
 	for _, v := range findUnused(c, u, 24*time.Hour) {
 		if err := c.remove(v, u.keepMod[v.mod]); err != nil {
 			t.Fatal(err)

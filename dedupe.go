@@ -4,139 +4,219 @@ package main
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 )
 
 type file struct {
-	path   string
+	rel    string
 	size   int64
 	ino    uint64
 	mode   fs.FileMode
 	mtime  time.Time
+	hash   string
 	shared bool
 }
 
 type clone struct {
-	src, dst *file
+	src string
+	dst *file
 }
 
-func dedupe(c *cache, dry, verbose bool) {
-	jobs := planClones(dupGroups(c))
+// index maps a content hash to the cached file that later copies get cloned from, like pnpm's store.
+type index struct {
+	root   string
+	byHash map[string]string
+	stamp  time.Time
+}
+
+func dedupe(root string, dry, verbose, onlyNew bool) {
+	start := time.Now()
+	if !dry {
+		unlock, ok := lock(root)
+		if !ok {
+			if onlyNew {
+				return
+			}
+			die("another modvac dedupe is running")
+		}
+		defer unlock()
+	}
+
+	ix := loadIndex(root)
+	full := !onlyNew || ix.stamp.IsZero()
+	if full {
+		ix.byHash = map[string]string{}
+	}
+	var dirs []string
+	for _, d := range versionDirs(root) {
+		if info, err := os.Stat(d); full || (err == nil && !info.ModTime().Before(ix.stamp)) {
+			dirs = append(dirs, d)
+		}
+	}
+
+	jobs, added := plan(ix, scanFiles(root, dirs, full), full)
 	var total int64
 	for _, j := range jobs {
 		total += j.dst.size
 	}
 	if dry {
-		fmt.Printf("%d duplicate files, up to %s\n", len(jobs), human(total))
+		fmt.Printf("%d duplicate files in %d versions, up to %s\n", len(jobs), len(dirs), human(total))
 		return
 	}
-	before := freeBytes(c.root)
+
+	before := freeBytes(root)
 	for _, j := range jobs {
-		check(cloneOver(j.src, j.dst))
+		check(cloneOver(root, j))
 		if verbose {
-			fmt.Println("cloned", j.dst.path)
+			fmt.Println("cloned", j.dst.rel)
 		}
 	}
-	fmt.Printf("cloned %d files, freed %s\n", len(jobs), human(freeBytes(c.root)-before))
+	check(ix.save(added, full, start.Add(-time.Minute)))
+	fmt.Printf("cloned %d files in %d versions, freed %s\n", len(jobs), len(dirs), human(freeBytes(root)-before))
 }
 
-func dupGroups(c *cache) [][]*file {
-	var dirs []string
-	for _, v := range c.vers {
-		if v.dir != "" {
-			dirs = append(dirs, v.dir)
-		}
-	}
+// With full false, files already sharing their data are skipped unhashed: only a full run needs them as sources.
+func scanFiles(root string, dirs []string, full bool) []*file {
 	lists := make([][]*file, len(dirs))
-	parallel(len(dirs), func(i int) { lists[i] = listFiles(dirs[i]) })
-
-	bySize := map[int64][]*file{}
+	parallel(len(dirs), func(i int) { lists[i] = listFiles(root, dirs[i]) })
+	var files []*file
 	for _, l := range lists {
-		for _, f := range l {
-			bySize[f.size] = append(bySize[f.size], f)
-		}
+		files = append(files, l...)
 	}
-	var cands []*file
-	for _, g := range bySize {
-		if len(g) > 1 {
-			cands = append(cands, g...)
+	sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
+	parallel(len(files), func(i int) {
+		p := filepath.Join(root, files[i].rel)
+		n, ok := privateSize(p)
+		files[i].shared = ok && n == 0
+		if full || !files[i].shared {
+			files[i].hash = hashFile(p)
 		}
-	}
-	sums := make([]string, len(cands))
-	parallel(len(cands), func(i int) {
-		sums[i] = hashFile(cands[i].path)
-		n, ok := privateSize(cands[i].path)
-		cands[i].shared = ok && n == 0
 	})
-
-	byHash := map[string][]*file{}
-	for i, f := range cands {
-		if sums[i] != "" {
-			byHash[sums[i]] = append(byHash[sums[i]], f)
-		}
-	}
-	var groups [][]*file
-	for _, g := range byHash {
-		if len(g) > 1 {
-			sort.Slice(g, func(i, j int) bool { return g[i].path < g[j].path })
-			groups = append(groups, g)
-		}
-	}
-	return groups
+	return files
 }
 
-// Clones from a file already sharing its data, so re-runs only touch new downloads.
-func planClones(groups [][]*file) []clone {
-	var jobs []clone
-	for _, g := range groups {
-		src := g[0]
-		for _, f := range g {
-			if f.shared {
-				src = f
-				break
-			}
-		}
-		for _, f := range g {
-			if f != src && f.ino != src.ino && !f.shared {
-				jobs = append(jobs, clone{src, f})
+// A file already sharing its data becomes the source, so a full re-run only touches new downloads.
+func plan(ix *index, files []*file, full bool) (jobs []clone, added []*file) {
+	if full {
+		for _, f := range files {
+			if f.shared && f.hash != "" && ix.byHash[f.hash] == "" {
+				ix.byHash[f.hash] = f.rel
+				added = append(added, f)
 			}
 		}
 	}
-	return jobs
+	for _, f := range files {
+		if f.hash == "" {
+			continue
+		}
+		src, ok := ix.byHash[f.hash]
+		if ok && src == f.rel {
+			continue
+		}
+		info, err := os.Lstat(filepath.Join(ix.root, src))
+		if !ok || err != nil || info.Size() != f.size {
+			ix.byHash[f.hash] = f.rel
+			added = append(added, f)
+			continue
+		}
+		if f.shared || uint64(info.Sys().(*syscall.Stat_t).Ino) == f.ino {
+			continue
+		}
+		jobs = append(jobs, clone{src, f})
+	}
+	return jobs, added
 }
 
-// Clone to a temp file, then rename: a concurrent build sees the old file or the clone, never half of one.
-func cloneOver(src, dst *file) error {
-	dir := filepath.Dir(dst.path)
+// Clone into cache/modvac, then rename over the duplicate: a build sees the old file or the clone, never half
+// of one, and a crash leaves nothing inside the module directory.
+func cloneOver(root string, j clone) error {
+	dst := filepath.Join(root, j.dst.rel)
+	tmp := filepath.Join(indexDir(root), "tmp")
+	os.Remove(tmp)
+	if err := cloneFile(filepath.Join(root, j.src), tmp); err != nil {
+		return fmt.Errorf("clone %s: %w (needs APFS, btrfs or XFS)", j.dst.rel, err)
+	}
+	os.Chmod(tmp, j.dst.mode)
+	os.Chtimes(tmp, j.dst.mtime, j.dst.mtime)
+
+	dir := filepath.Dir(dst)
 	info, err := os.Stat(dir)
 	if err != nil {
 		return err
 	}
 	os.Chmod(dir, info.Mode().Perm()|0o200)
-	defer os.Chmod(dir, info.Mode().Perm())
-
-	tmp := filepath.Join(dir, ".modvac-tmp")
-	os.Remove(tmp)
-	if err := cloneFile(src.path, tmp); err != nil {
-		return fmt.Errorf("clone %s: %w (needs APFS, btrfs or XFS)", dst.path, err)
-	}
-	os.Chmod(tmp, dst.mode)
-	os.Chtimes(tmp, dst.mtime, dst.mtime)
-	if err := os.Rename(tmp, dst.path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
+	err = os.Rename(tmp, dst)
+	os.Chmod(dir, info.Mode().Perm())
+	os.Chtimes(dir, info.ModTime(), info.ModTime())
+	return err
 }
 
-func listFiles(dir string) []*file {
+func indexDir(root string) string { return filepath.Join(root, "cache", "modvac") }
+
+func loadIndex(root string) *index {
+	ix := &index{root: root, byHash: map[string]string{}}
+	if info, err := os.Stat(filepath.Join(indexDir(root), "stamp")); err == nil {
+		ix.stamp = info.ModTime()
+	}
+	data, _ := os.ReadFile(filepath.Join(indexDir(root), "index"))
+	for line := range strings.Lines(string(data)) {
+		if hash, rel, ok := strings.Cut(strings.TrimSuffix(line, "\n"), " "); ok {
+			ix.byHash[hash] = rel
+		}
+	}
+	return ix
+}
+
+// The index is append-only between full runs; later lines win, and entries for pruned files are replaced lazily.
+func (ix *index) save(added []*file, full bool, stamp time.Time) error {
+	flags := os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	if full {
+		flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	}
+	f, err := os.OpenFile(filepath.Join(indexDir(ix.root), "index"), flags, 0o644)
+	if err != nil {
+		return err
+	}
+	var b strings.Builder
+	for _, a := range added {
+		b.WriteString(a.hash)
+		b.WriteString(" ")
+		b.WriteString(a.rel)
+		b.WriteString("\n")
+	}
+	if _, err := f.WriteString(b.String()); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	p := filepath.Join(indexDir(ix.root), "stamp")
+	os.WriteFile(p, nil, 0o644)
+	return os.Chtimes(p, stamp, stamp)
+}
+
+func lock(root string) (func(), bool) {
+	check(os.MkdirAll(indexDir(root), 0o755))
+	f, err := os.OpenFile(filepath.Join(indexDir(root), "lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	check(err)
+	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		f.Close()
+		return nil, false
+	}
+	return func() { f.Close() }, true
+}
+
+func listFiles(root, dir string) []*file {
 	var out []*file
 	filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || !d.Type().IsRegular() {
@@ -147,7 +227,7 @@ func listFiles(dir string) []*file {
 			return nil
 		}
 		ino := uint64(info.Sys().(*syscall.Stat_t).Ino)
-		out = append(out, &file{p, info.Size(), ino, info.Mode().Perm(), info.ModTime(), false})
+		out = append(out, &file{rel: p[len(root)+1:], size: info.Size(), ino: ino, mode: info.Mode().Perm(), mtime: info.ModTime()})
 		return nil
 	})
 	return out
@@ -163,7 +243,7 @@ func hashFile(path string) string {
 	if _, err := io.Copy(h, f); err != nil {
 		return ""
 	}
-	return string(h.Sum(nil))
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func freeBytes(path string) int64 {

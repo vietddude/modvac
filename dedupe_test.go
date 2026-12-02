@@ -5,50 +5,62 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestDedupe(t *testing.T) {
 	cache := newCache(t)
-	shared := "package text // same in both versions\n"
+	probe := filepath.Join(cache, "probe")
+	put(t, probe, "x")
+	if err := cloneFile(probe, probe+".clone"); err != nil {
+		t.Skip("no clone support here:", err)
+	}
+	os.Remove(probe)
+	os.Remove(probe + ".clone")
+
+	shared := "package text // same in every version\n"
 	mtime := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
-	for _, ver := range []string{"v0.23.0", "v0.24.0"} {
+	text := func(ver string) string {
 		dir := mkmod(t, cache, "golang.org/x/text@"+ver, map[string]string{
 			"shared.go":  shared,
 			"version.go": "package text // " + ver + "\n",
 		})
 		os.Chtimes(filepath.Join(dir, "shared.go"), mtime, mtime)
+		return dir
 	}
+	text("v0.23.0")
+	v24 := text("v0.24.0")
+	dirInfo, _ := os.Stat(v24)
 
-	jobs := planClones(dupGroups(loadCache(cache)))
-	if len(jobs) != 1 {
-		t.Fatalf("planned %d clones, want 1", len(jobs))
-	}
-	if err := cloneOver(jobs[0].src, jobs[0].dst); err != nil {
-		t.Skip("no clone support here:", err)
-	}
+	dedupe(cache, false, false, false)
 
-	dst := jobs[0].dst.path
+	dst := filepath.Join(v24, "shared.go")
 	if got, _ := os.ReadFile(dst); string(got) != shared {
 		t.Errorf("content = %q", got)
 	}
 	info, _ := os.Stat(dst)
 	if info.Mode().Perm() != 0o444 || !info.ModTime().Equal(mtime) {
-		t.Errorf("mode %v mtime %v not preserved", info.Mode().Perm(), info.ModTime())
+		t.Errorf("file mode %v mtime %v not preserved", info.Mode().Perm(), info.ModTime())
 	}
-	if dirInfo, _ := os.Stat(filepath.Dir(dst)); dirInfo.Mode().Perm() != 0o555 {
-		t.Errorf("dir mode %v not restored", dirInfo.Mode().Perm())
+	if after, _ := os.Stat(v24); after.Mode().Perm() != 0o555 || !after.ModTime().Equal(dirInfo.ModTime()) {
+		t.Errorf("dir mode %v mtime %v not restored", after.Mode().Perm(), after.ModTime())
 	}
-	if exists(filepath.Join(filepath.Dir(dst), ".modvac-tmp")) {
-		t.Error("temp file left behind")
+	if n, ok := privateSize(dst); ok && n != 0 {
+		t.Errorf("v0.24.0 shared.go still has %d private bytes", n)
 	}
-	if again := planClones(dupGroups(loadCache(cache))); len(again) != 0 && privateSizeSupported(dst) {
-		t.Errorf("re-run planned %d clones, want 0", len(again))
+	index, _ := os.ReadFile(filepath.Join(indexDir(cache), "index"))
+	if strings.Count(string(index), "\n") != 3 {
+		t.Errorf("index should hold 3 unique files:\n%s", index)
 	}
-}
 
-func privateSizeSupported(path string) bool {
-	_, ok := privateSize(path)
-	return ok
+	v25 := text("v0.25.0")
+	dedupe(cache, false, false, true)
+	if n, ok := privateSize(filepath.Join(v25, "shared.go")); ok && n != 0 {
+		t.Errorf("-new did not clone v0.25.0 shared.go (%d private bytes)", n)
+	}
+	if strings.Contains(strings.Join(versionDirs(cache), " "), "modvac") {
+		t.Error("index dir listed as a module version")
+	}
 }

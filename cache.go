@@ -39,28 +39,37 @@ func goModCache() string {
 	return strings.TrimSpace(string(out))
 }
 
-func loadCache(root string) *cache {
-	c := &cache{root, map[module.Version]*version{}}
-
-	var extracted []*version
+func versionDirs(root string) []string {
+	var dirs []string
+	skip := filepath.Join(root, "cache")
 	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || !d.IsDir() || p == root {
 			return nil
 		}
-		rel := filepath.ToSlash(p[len(root)+1:])
-		if rel == "cache" {
+		if p == skip {
 			return filepath.SkipDir
 		}
-		i := strings.LastIndexByte(rel, '@')
-		if i < 0 {
-			return nil
+		if strings.Contains(d.Name(), "@") {
+			dirs = append(dirs, p)
+			return filepath.SkipDir
 		}
-		if v := c.add(rel[:i], rel[i+1:], d); v != nil {
-			v.dir = p
+		return nil
+	})
+	return dirs
+}
+
+func loadCache(root string) *cache {
+	c := &cache{root, map[module.Version]*version{}}
+
+	var extracted []*version
+	for _, dir := range versionDirs(root) {
+		rel := filepath.ToSlash(dir[len(root)+1:])
+		i := strings.LastIndexByte(rel, '@')
+		if v := c.add(rel[:i], rel[i+1:], dir); v != nil {
+			v.dir = dir
 			extracted = append(extracted, v)
 		}
-		return filepath.SkipDir
-	})
+	}
 	parallel(len(extracted), func(i int) { extracted[i].size += dirSize(extracted[i].dir) })
 
 	dl := filepath.Join(root, "cache", "download")
@@ -72,7 +81,7 @@ func loadCache(root string) *cache {
 		if modDir == dl {
 			return nil
 		}
-		if v := c.add(filepath.ToSlash(modDir[len(dl)+1:]), strings.TrimSuffix(d.Name(), ".zip"), d); v != nil {
+		if v := c.add(filepath.ToSlash(modDir[len(dl)+1:]), strings.TrimSuffix(d.Name(), ".zip"), p); v != nil {
 			if info, err := d.Info(); err == nil {
 				v.size += info.Size()
 			}
@@ -82,19 +91,19 @@ func loadCache(root string) *cache {
 	return c
 }
 
-func (c *cache) add(escPath, escVer string, d fs.DirEntry) *version {
-	path, err1 := module.UnescapePath(escPath)
+func (c *cache) add(escPath, escVer, path string) *version {
+	modPath, err1 := module.UnescapePath(escPath)
 	ver, err2 := module.UnescapeVersion(escVer)
 	if err1 != nil || err2 != nil {
 		return nil
 	}
-	m := module.Version{Path: path, Version: ver}
+	m := module.Version{Path: modPath, Version: ver}
 	v := c.vers[m]
 	if v == nil {
 		v = &version{mod: m, escPath: escPath, escVer: escVer}
 		c.vers[m] = v
 	}
-	if info, err := d.Info(); err == nil && info.ModTime().After(v.mtime) {
+	if info, err := os.Stat(path); err == nil && info.ModTime().After(v.mtime) {
 		v.mtime = info.ModTime()
 	}
 	return v
@@ -126,18 +135,22 @@ func (c *cache) remove(v *version, keepMod bool) error {
 	return nil
 }
 
-func findUsed(roots []string) used {
+// skip holds absolute paths never searched, above all the module cache: every cached module has its own go.sum.
+func findUsed(roots, skip []string) used {
 	u := used{map[module.Version]bool{}, map[module.Version]bool{}, 0}
+	skipped := map[string]bool{}
+	for _, s := range skip {
+		skipped[s] = true
+	}
 	for _, root := range roots {
 		filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return nil
 			}
+			if d.IsDir() && (skipped[p] || d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == "Pods") {
+				return filepath.SkipDir
+			}
 			switch d.Name() {
-			case ".git", "node_modules", "Pods":
-				if d.IsDir() {
-					return filepath.SkipDir
-				}
 			case "go.sum", "go.work.sum":
 				u.sums++
 				u.read(p, true)
@@ -196,13 +209,11 @@ func parallel(n int, fn func(int)) {
 	var wg sync.WaitGroup
 	next := make(chan int)
 	for range runtime.NumCPU() {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := range next {
 				fn(i)
 			}
-		}()
+		})
 	}
 	for i := range n {
 		next <- i

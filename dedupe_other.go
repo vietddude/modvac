@@ -2,6 +2,6 @@
 
 package main
 
-func dedupe(c *cache, dry, verbose bool) {
+func dedupe(root string, dry, verbose, onlyNew bool) {
 	die("dedupe needs macOS or Linux")
 }

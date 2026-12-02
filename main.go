@@ -4,20 +4,30 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"time"
 )
 
 const usage = `modvac: reclaim space in the Go module cache
 
-  modvac prune [-n] [-v] [-min-age 24h] root ...
-      remove versions that no go.sum, go.work.sum, go.mod or go.work under the roots uses
+  modvac prune [-n] [-v] [-min-age 24h] [root ...]
+      remove versions that no go.sum, go.work.sum, go.mod or go.work under the roots
+      (default: your home folder) uses
 
-  modvac dedupe [-n] [-v]
+  modvac dedupe [-n] [-v] [-new]
       store identical files once, as copy-on-write clones (APFS, btrfs, XFS)
 
-  -n  dry run, only report
-  -v  list each version or file
+  modvac init
+      print a shell function that runs dedupe -new after every go command;
+      add eval "$(modvac init)" to ~/.zshrc or ~/.bashrc
+
+  -n    dry run, only report
+  -v    list each version or file
+  -new  only versions downloaded since the last dedupe
+`
+
+const shellInit = `go() { command go "$@"; local s=$?; (modvac dedupe -new >/dev/null 2>&1 &); return $s; }
 `
 
 func main() {
@@ -25,6 +35,7 @@ func main() {
 	flags.Usage = func() { fmt.Fprint(os.Stderr, usage) }
 	dry := flags.Bool("n", false, "")
 	verbose := flags.Bool("v", false, "")
+	onlyNew := flags.Bool("new", false, "")
 	minAge := flags.Duration("min-age", 24*time.Hour, "")
 	if len(os.Args) < 2 {
 		flags.Usage()
@@ -36,7 +47,9 @@ func main() {
 	case "prune":
 		prune(flags.Args(), *dry, *verbose, *minAge)
 	case "dedupe":
-		dedupe(loadCache(goModCache()), *dry, *verbose)
+		dedupe(goModCache(), *dry, *verbose, *onlyNew)
+	case "init":
+		fmt.Print(shellInit)
 	default:
 		flags.Usage()
 		os.Exit(2)
@@ -44,19 +57,25 @@ func main() {
 }
 
 func prune(roots []string, dry, verbose bool, minAge time.Duration) {
+	home, err := os.UserHomeDir()
+	check(err)
 	if len(roots) == 0 {
-		die("prune needs project roots, e.g. modvac prune ~/code")
+		roots = []string{home}
 	}
-	for _, r := range roots {
-		_, err := os.Stat(r)
+	for i, r := range roots {
+		abs, err := filepath.Abs(r)
 		check(err)
+		_, err = os.Stat(abs)
+		check(err)
+		roots[i] = abs
 	}
-	u := findUsed(roots)
+	root := goModCache()
+	u := findUsed(roots, []string{root, filepath.Join(home, "Library"), filepath.Join(home, ".Trash")})
 	if u.sums == 0 {
 		die("no go.sum files under", roots)
 	}
 
-	c := loadCache(goModCache())
+	c := loadCache(root)
 	unused := findUnused(c, u, minAge)
 	var total int64
 	for _, v := range unused {
