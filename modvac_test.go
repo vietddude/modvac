@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -72,8 +73,10 @@ func TestPrune(t *testing.T) {
 	futureReplaced := mkmod(t, cache, "example.com/futurefork@v3.0.0", src)
 	futureRequired := mkmod(t, cache, "example.com/futuredep@v0.3.0", src)
 	download(t, cache, "example.com/old", "v0.9.0")
+	put(t, filepath.Join(cache, "cache", "download", "example.com/old/@v/v0.9.0.lock"), "")
 	toolchain := mkmod(t, cache, fmt.Sprintf(tc, "1.26.1"), src)
 	oldToolchain := mkmod(t, cache, fmt.Sprintf(tc, "1.20.0"), src)
+	langToolchain := mkmod(t, cache, fmt.Sprintf(tc, "1.23.0"), src)
 
 	old := time.Now().Add(-48 * time.Hour)
 	filepath.WalkDir(cache, func(p string, d os.DirEntry, err error) error {
@@ -89,6 +92,7 @@ func TestPrune(t *testing.T) {
 	put(t, filepath.Join(root, "go.work"), "go 1.24\n\nuse ./app\n\nreplace example.com/lib => example.com/workfork v2.0.0\n")
 	put(t, filepath.Join(root, "future", "go.mod"), "module future\n\ngo 1.24\n\nfrobnicate on\n\n"+
 		"require example.com/futuredep v0.3.0\n\nreplace example.com/x => example.com/futurefork v3.0.0 // fork\n")
+	put(t, filepath.Join(root, "lang", "go.mod"), "module lang\n\ngo 1.23\n")
 	put(t, filepath.Join(root, "node_modules", "dep", "go.sum"), "example.com/old v0.9.0 h1:x=\n")
 	put(t, filepath.Join(cache, "example.com", "go.sum"), "example.com/old v0.9.0 h1:x=\n")
 
@@ -124,8 +128,10 @@ func TestPrune(t *testing.T) {
 		gone: false,
 		filepath.Join(dl, "example.com/old/@v/v0.9.0.mod"): false,
 		filepath.Join(cache, "example.com", "old@v0.9.0"):  false,
-		toolchain:      true,
-		oldToolchain:   false,
+		toolchain:     true,
+		oldToolchain:  false,
+		langToolchain: true,
+		filepath.Join(dl, "example.com/old/@v/v0.9.0.lock"): false,
 		fresh:          true,
 		secret:         true,
 		required:       true,
@@ -154,6 +160,36 @@ func TestToolDirsKeepProjectFolders(t *testing.T) {
 			if d == project {
 				t.Errorf("%s can hold Go projects and must not be skipped", d)
 			}
+		}
+	}
+}
+
+func TestGoLineToolchain(t *testing.T) {
+	for in, want := range map[string]string{
+		"1.20": "1.20", "1.21": "1.21.0", "1.23": "1.23.0", "1.23.4": "1.23.4", "1.24rc1": "1.24rc1", "1.21.0": "1.21.0",
+	} {
+		if got := goLineToolchain(in); got != want {
+			t.Errorf("goLineToolchain(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestParseAnywhere(t *testing.T) {
+	for _, tc := range []struct {
+		args, want []string
+		verbose    bool
+	}{
+		{[]string{"-v", "a"}, []string{"a"}, true},
+		{[]string{"a", "-v", "b"}, []string{"a", "b"}, true},
+		{[]string{"a", "b"}, []string{"a", "b"}, false},
+		{[]string{"a", "--", "-v"}, []string{"a", "-v"}, false},
+		{nil, nil, false},
+	} {
+		flags := flag.NewFlagSet("t", flag.ContinueOnError)
+		v := flags.Bool("v", false, "")
+		got := parseAnywhere(flags, tc.args)
+		if fmt.Sprint(got) != fmt.Sprint(tc.want) || *v != tc.verbose {
+			t.Errorf("%q: args %q verbose %v, want %q %v", tc.args, got, *v, tc.want, tc.verbose)
 		}
 	}
 }

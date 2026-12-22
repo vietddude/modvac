@@ -73,3 +73,52 @@ func TestDedupe(t *testing.T) {
 		t.Error("index dir listed as a module version")
 	}
 }
+
+// Files each cloned to some other copy look shared, yet still hold their own data: a btrfs snapshot does the
+// same to every file. dedupe must clone them anyway, and stats must not count them as saved.
+func TestDedupeSharedElsewhere(t *testing.T) {
+	cache := newCache(t)
+	probe := filepath.Join(cache, "probe")
+	put(t, probe, "x")
+	if err := cloneFile(probe, probe+".clone"); err != nil {
+		if os.Getenv("MODVAC_REQUIRE_CLONE") != "" {
+			t.Fatal("clone failed where it must work:", err)
+		}
+		t.Skip("no clone support here:", err)
+	}
+	os.Remove(probe)
+	os.Remove(probe + ".clone")
+
+	shared := "package text\n" + strings.Repeat("// same in every version\n", 400)
+	elsewhere := t.TempDir()
+	var files []string
+	for _, ver := range []string{"v0.23.0", "v0.24.0"} {
+		dir := mkmod(t, cache, "golang.org/x/text@"+ver, map[string]string{"shared.go": shared})
+		f := filepath.Join(dir, "shared.go")
+		if err := cloneFile(f, filepath.Join(elsewhere, ver)); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, f)
+	}
+	a, _ := dataKey(files[0])
+	b, _ := dataKey(files[1])
+	if a == "" || a == b {
+		t.Fatalf("separate copies need distinct, known keys: %q %q", a, b)
+	}
+	if c, _ := dataKey(filepath.Join(elsewhere, "v0.23.0")); c != a {
+		t.Fatalf("a clone must have its original's key: %q vs %q", c, a)
+	}
+	if _, _, apparent, onDisk := measure(cache); onDisk < apparent {
+		t.Errorf("nothing deduped yet, but stats says on disk %d < du %d", onDisk, apparent)
+	}
+
+	dedupe(cache, false, false, false)
+	a, _ = dataKey(files[0])
+	b, _ = dataKey(files[1])
+	if a != b {
+		t.Errorf("files shared only with outside copies were not deduped: %q %q", a, b)
+	}
+	if _, _, apparent, onDisk := measure(cache); onDisk >= apparent {
+		t.Errorf("after dedupe on disk %d should be below du %d", onDisk, apparent)
+	}
+}

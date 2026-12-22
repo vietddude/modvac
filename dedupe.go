@@ -98,8 +98,9 @@ func stats(root string) {
 	fmt.Printf("on disk   %s (dedupe saves %s, %.0f%%)\n", human(onDisk), human(saved), pct)
 }
 
-// du counts every clone in full; on disk counts unshared bytes, plus each shared content once (by hash, not
-// the index, which loses sources when prune deletes them).
+// du counts every clone in full; on disk counts unshared bytes, plus each piece of shared data once. Shared data
+// is told apart by where it sits (dataKey), so a file only shared with a snapshot still counts in full; by hash
+// only where that is unknown. Not by the index, which loses sources when prune deletes them.
 func measure(root string) (versions, files int, apparent, onDisk int64) {
 	dirs := versionDirs(root)
 	lists := make([][]*file, len(dirs))
@@ -114,7 +115,11 @@ func measure(root string) (versions, files int, apparent, onDisk int64) {
 		p := filepath.Join(root, all[i].rel)
 		priv[i], known[i] = privateSize(p)
 		if known[i] && priv[i] == 0 {
-			all[i].hash = hashFile(p)
+			if key, _ := dataKey(p); key != "" {
+				all[i].hash = "at " + key
+			} else {
+				all[i].hash = hashFile(p)
+			}
 		}
 	})
 
@@ -136,7 +141,7 @@ func measure(root string) (versions, files int, apparent, onDisk int64) {
 	return len(dirs), len(all), apparent, onDisk
 }
 
-// With full false, files already sharing their data are skipped unhashed: only a full run needs them as sources.
+// Every file is hashed; whether one already shares its data is only asked on a full run, to pick sources.
 func scanFiles(root string, dirs []string, full bool) []*file {
 	lists := make([][]*file, len(dirs))
 	parallel(len(dirs), func(i int) { lists[i] = listFiles(root, dirs[i]) })
@@ -147,11 +152,11 @@ func scanFiles(root string, dirs []string, full bool) []*file {
 	sort.Slice(files, func(i, j int) bool { return files[i].rel < files[j].rel })
 	parallel(len(files), func(i int) {
 		p := filepath.Join(root, files[i].rel)
-		n, ok := privateSize(p)
-		files[i].shared = ok && n == 0
-		if full || !files[i].shared {
-			files[i].hash = hashFile(p)
+		if full {
+			n, ok := privateSize(p)
+			files[i].shared = ok && n == 0
 		}
+		files[i].hash = hashFile(p)
 	})
 	return files
 }
@@ -180,8 +185,20 @@ func plan(ix *index, files []*file, full bool) (jobs []clone, added []*file) {
 			added = append(added, f)
 			continue
 		}
-		if f.shared || uint64(info.Sys().(*syscall.Stat_t).Ino) == f.ino {
+		if uint64(info.Sys().(*syscall.Stat_t).Ino) == f.ino {
 			continue
+		}
+		// Being shared is not enough: on btrfs a snapshot shares every file, cloned or not.
+		key, shareable := dataKey(filepath.Join(ix.root, f.rel))
+		if !shareable {
+			continue
+		}
+		if key != "" {
+			if srcKey, _ := dataKey(filepath.Join(ix.root, src)); srcKey == key {
+				continue
+			}
+		} else if n, ok := privateSize(filepath.Join(ix.root, f.rel)); ok && n == 0 {
+			continue // where the data sits is unknown: trust that a fully shared file was cloned before
 		}
 		jobs = append(jobs, clone{src, f})
 	}
