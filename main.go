@@ -56,17 +56,17 @@ func main() {
 		flags.Usage()
 		os.Exit(2)
 	}
-	flags.Parse(os.Args[2:])
+	args := parseAnywhere(flags, os.Args[2:])
 
 	switch os.Args[1] {
 	case "prune":
-		prune(flags.Args(), *dry, *verbose, *private, *minAge)
+		prune(args, *dry, *verbose, *private, *minAge)
 	case "dedupe":
 		dedupe(goModCache(), *dry, *verbose, *onlyNew)
 	case "stats":
 		stats(goModCache())
 	case "init":
-		if flags.Arg(0) == "fish" {
+		if len(args) > 0 && args[0] == "fish" {
 			fmt.Print(fishInit)
 		} else {
 			fmt.Print(shellInit)
@@ -74,6 +74,24 @@ func main() {
 	default:
 		flags.Usage()
 		os.Exit(2)
+	}
+}
+
+// parseAnywhere lets flags follow arguments, as in modvac prune ~/src -v; the flag package stops at the first
+// argument. Everything after -- is an argument.
+func parseAnywhere(flags *flag.FlagSet, args []string) []string {
+	var out []string
+	for {
+		flags.Parse(args)
+		rest := flags.Args()
+		if len(rest) == 0 {
+			return out
+		}
+		if n := len(args) - len(rest); n > 0 && args[n-1] == "--" {
+			return append(out, rest...)
+		}
+		out = append(out, rest[0])
+		args = rest[1:]
 	}
 }
 

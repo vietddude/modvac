@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -143,7 +144,7 @@ func (c *cache) remove(v *version, keepMod bool) error {
 	base := filepath.Join(c.root, "cache", "download", filepath.FromSlash(v.escPath), "@v", v.escVer)
 	exts := []string{".zip", ".ziphash", ".partial"}
 	if !keepMod {
-		exts = append(exts, ".mod", ".info")
+		exts = append(exts, ".mod", ".info", ".lock")
 	}
 	for _, ext := range exts {
 		os.Remove(base + ext)
@@ -219,12 +220,23 @@ func (u *used) readMod(path string) {
 		}
 		f := strings.Fields(line)
 		if len(f) == 2 && f[0] == "go" {
-			u.keepToolchain("go" + f[1])
+			u.keepToolchain("go" + goLineToolchain(f[1]))
 		}
 		if len(f) == 2 && f[0] == "toolchain" {
 			u.keepToolchain(f[1])
 		}
 	}
+}
+
+// From Go 1.21 a go line naming only a language version, like "go 1.22", makes Go fetch that line's first
+// release, go1.22.0: no toolchain is named go1.22 (golang.org/issue/62278).
+func goLineToolchain(v string) string {
+	major, minor, ok := strings.Cut(v, ".")
+	n, err := strconv.Atoi(minor)
+	if ok && major == "1" && err == nil && n >= 21 {
+		return v + ".0"
+	}
+	return v
 }
 
 func (u *used) keepToolchain(name string) {
